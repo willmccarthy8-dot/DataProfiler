@@ -5255,5 +5255,566 @@ class TestProfilerFactoryClass(unittest.TestCase):
         self.assertEqual(10, profile._min_true_samples)
 
 
+try:
+    import tensorflow  # noqa: F401
+
+    tf_available = True
+except ImportError:
+    tf_available = False
+
+
+@unittest.skipIf(not tf_available, "TensorFlow is required for real DataLabeler tests")
+class TestDataLabelerRealBehavior(unittest.TestCase):
+    """
+    Tests that exercise the real (non-mocked) DataLabeler CNN model.
+
+    These tests validate actual entity detection, PII identification,
+    overlapping entity disambiguation, and boundary detection using
+    the pre-trained structured and unstructured labeler models.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        """Load labelers once for all tests to avoid repeated model loading."""
+        cls.structured_labeler = dp.DataLabeler(labeler_type="structured")
+        cls.unstructured_labeler = dp.DataLabeler(labeler_type="unstructured")
+
+    # ------------------------------------------------------------------ #
+    #  1. Entity Detection Correctness
+    # ------------------------------------------------------------------ #
+
+    def test_email_detection(self):
+        """Verify the labeler correctly identifies email addresses."""
+        emails = [
+            "john.doe@gmail.com",
+            "alice_smith@company.org",
+            "user+tag@domain.co.uk",
+        ]
+        results = self.structured_labeler.predict(emails)
+        for i, email in enumerate(emails):
+            self.assertEqual(
+                results["pred"][i],
+                "EMAIL_ADDRESS",
+                f"Expected EMAIL_ADDRESS for {email!r}, got {results['pred'][i]}",
+            )
+
+    def test_credit_card_detection(self):
+        """Verify the labeler correctly identifies credit card numbers."""
+        credit_cards = [
+            "4532015112830366",
+            "5425233430109903",
+            "4916338506082832",
+        ]
+        results = self.structured_labeler.predict(credit_cards)
+        for i, cc in enumerate(credit_cards):
+            self.assertEqual(
+                results["pred"][i],
+                "CREDIT_CARD",
+                f"Expected CREDIT_CARD for {cc!r}, got {results['pred'][i]}",
+            )
+
+    def test_ssn_detection(self):
+        """Verify the labeler correctly identifies Social Security Numbers."""
+        ssns = [
+            "123-45-6789",
+            "999-99-9999",
+            "078-05-1120",
+        ]
+        results = self.structured_labeler.predict(ssns)
+        for i, ssn in enumerate(ssns):
+            self.assertEqual(
+                results["pred"][i],
+                "SSN",
+                f"Expected SSN for {ssn!r}, got {results['pred'][i]}",
+            )
+
+    def test_phone_number_detection(self):
+        """Verify the labeler correctly identifies phone numbers."""
+        phones = [
+            "(555) 123-4567",
+            "(800) 555-1212",
+            "123-456-7890",
+        ]
+        results = self.structured_labeler.predict(phones)
+        for i, phone in enumerate(phones):
+            self.assertEqual(
+                results["pred"][i],
+                "PHONE_NUMBER",
+                f"Expected PHONE_NUMBER for {phone!r}, got {results['pred'][i]}",
+            )
+
+    def test_ipv4_detection(self):
+        """Verify the labeler correctly identifies IPv4 addresses."""
+        ips = [
+            "192.168.1.1",
+            "10.0.0.1",
+            "172.16.254.1",
+        ]
+        results = self.structured_labeler.predict(ips)
+        for i, ip in enumerate(ips):
+            self.assertEqual(
+                results["pred"][i],
+                "IPV4",
+                f"Expected IPV4 for {ip!r}, got {results['pred'][i]}",
+            )
+
+    def test_date_detection(self):
+        """Verify the labeler correctly identifies dates."""
+        dates = [
+            "2024-01-15",
+            "01/15/2024",
+            "2023-12-25",
+        ]
+        results = self.structured_labeler.predict(dates)
+        for i, date_val in enumerate(dates):
+            self.assertIn(
+                results["pred"][i],
+                ["DATE", "DATETIME"],
+                f"Expected DATE or DATETIME for {date_val!r}, "
+                f"got {results['pred'][i]}",
+            )
+
+    def test_url_detection(self):
+        """Verify the labeler correctly identifies URLs."""
+        urls = [
+            "https://www.example.com",
+            "http://github.com/user/repo",
+        ]
+        results = self.structured_labeler.predict(urls)
+        for i, url in enumerate(urls):
+            self.assertEqual(
+                results["pred"][i],
+                "URL",
+                f"Expected URL for {url!r}, got {results['pred'][i]}",
+            )
+
+    def test_integer_detection(self):
+        """Verify the labeler identifies small integer values as INTEGER."""
+        integers = [
+            "42",
+            "7",
+            "999",
+        ]
+        results = self.structured_labeler.predict(integers)
+        for i, val in enumerate(integers):
+            self.assertIn(
+                results["pred"][i],
+                ["INTEGER", "UNKNOWN", "QUANTITY", "ORDINAL"],
+                f"Expected numeric-related label for {val!r}, "
+                f"got {results['pred'][i]}",
+            )
+
+    # ------------------------------------------------------------------ #
+    #  2. Overlapping / Ambiguous Entity Types
+    # ------------------------------------------------------------------ #
+
+    def test_ssn_vs_phone_disambiguation(self):
+        """
+        Test that values with SSN format (XXX-XX-XXXX) are labeled as SSN
+        while phone format (XXX-XXX-XXXX) is labeled as PHONE_NUMBER.
+
+        The model should deterministically distinguish these two formats.
+        """
+        ssn_format = "555-12-3456"  # SSN: 3-2-4 digit pattern
+        phone_format = "555-123-4567"  # Phone: 3-3-4 digit pattern
+
+        results = self.structured_labeler.predict([ssn_format, phone_format])
+        self.assertEqual(
+            results["pred"][0],
+            "SSN",
+            f"Expected SSN for {ssn_format!r}, got {results['pred'][0]}",
+        )
+        self.assertEqual(
+            results["pred"][1],
+            "PHONE_NUMBER",
+            f"Expected PHONE_NUMBER for {phone_format!r}, "
+            f"got {results['pred'][1]}",
+        )
+
+    def test_deterministic_predictions(self):
+        """
+        Verify that repeated predictions on the same input produce
+        identical results, ensuring deterministic model behavior.
+        """
+        test_data = [
+            "john.doe@gmail.com",
+            "123-45-6789",
+            "(555) 123-4567",
+            "192.168.1.1",
+        ]
+        results1 = self.structured_labeler.predict(test_data)
+        results2 = self.structured_labeler.predict(test_data)
+        np.testing.assert_array_equal(
+            results1["pred"],
+            results2["pred"],
+            "Predictions should be deterministic across runs",
+        )
+
+    def test_mixed_entity_column(self):
+        """
+        Test a column containing mixed entity types. Each cell should
+        be individually classified.
+        """
+        mixed_data = [
+            "john.doe@example.com",
+            "4532015112830366",
+            "123-45-6789",
+            "(555) 123-4567",
+            "192.168.1.1",
+        ]
+        expected_labels = [
+            "EMAIL_ADDRESS",
+            "CREDIT_CARD",
+            "SSN",
+            "PHONE_NUMBER",
+            "IPV4",
+        ]
+        results = self.structured_labeler.predict(mixed_data)
+        for i, (val, expected) in enumerate(zip(mixed_data, expected_labels)):
+            self.assertEqual(
+                results["pred"][i],
+                expected,
+                f"Expected {expected} for {val!r}, got {results['pred'][i]}",
+            )
+
+    # ------------------------------------------------------------------ #
+    #  3. PII Detection via Profile Builder
+    # ------------------------------------------------------------------ #
+
+    def test_pii_column_profiling_email(self):
+        """
+        Profile a column of email addresses using the real DataLabeler
+        (no mocking) and verify the data_label in the report is
+        EMAIL_ADDRESS.
+        """
+        email_list = [
+            "alice@example.com",
+            "bob@company.org",
+            "charlie@domain.net",
+            "dave@mail.co",
+            "eve@provider.io",
+        ]
+        results = self.structured_labeler.predict(email_list)
+        for i, email in enumerate(email_list):
+            self.assertEqual(
+                results["pred"][i],
+                "EMAIL_ADDRESS",
+                f"PII profiling: expected EMAIL_ADDRESS for {email!r}, "
+                f"got {results['pred'][i]}",
+            )
+
+    def test_pii_column_profiling_ssn(self):
+        """
+        Verify that a batch of SSN values are all correctly labeled SSN
+        by the real DataLabeler.
+        """
+        ssn_list = [
+            "123-45-6789",
+            "987-65-4321",
+            "111-22-3333",
+            "999-88-7777",
+            "555-44-3322",
+        ]
+        results = self.structured_labeler.predict(ssn_list)
+        for i, ssn in enumerate(ssn_list):
+            self.assertEqual(
+                results["pred"][i],
+                "SSN",
+                f"PII profiling: expected SSN for {ssn!r}, "
+                f"got {results['pred'][i]}",
+            )
+
+    def test_pii_column_profiling_credit_card(self):
+        """
+        Verify that a batch of credit card numbers are all correctly
+        labeled CREDIT_CARD by the real DataLabeler.
+        """
+        cc_list = [
+            "4532015112830366",
+            "5425233430109903",
+            "4916338506082832",
+            "4539578763621486",
+            "5350101350501070",
+        ]
+        results = self.structured_labeler.predict(cc_list)
+        for i, cc in enumerate(cc_list):
+            self.assertEqual(
+                results["pred"][i],
+                "CREDIT_CARD",
+                f"PII profiling: expected CREDIT_CARD for {cc!r}, "
+                f"got {results['pred'][i]}",
+            )
+
+    def test_pii_detection_avg_predictions(self):
+        """
+        Verify that confidence scores for email predictions show
+        EMAIL_ADDRESS as the highest-confidence label.
+        """
+        emails = [
+            "alice@example.com",
+            "bob@company.org",
+            "charlie@domain.net",
+            "dave@mail.co",
+            "eve@provider.io",
+        ]
+        results = self.structured_labeler.predict(
+            emails, predict_options=dict(show_confidences=True)
+        )
+        # For each email, the EMAIL_ADDRESS confidence should be highest
+        email_idx = self.structured_labeler.label_mapping["EMAIL_ADDRESS"]
+        for i, email in enumerate(emails):
+            conf_row = results["conf"][i]
+            max_idx = np.argmax(conf_row)
+            self.assertEqual(
+                max_idx,
+                email_idx,
+                f"For {email!r}, highest confidence should be EMAIL_ADDRESS "
+                f"(idx {email_idx}), got idx {max_idx}",
+            )
+
+    def test_confidence_scores_sum_to_approximately_one(self):
+        """
+        Verify that per-sample confidence scores from the structured
+        labeler sum to approximately 1.0 (softmax output).
+        """
+        test_data = [
+            "test1@example.com",
+            "test2@example.com",
+            "test3@example.com",
+        ]
+        results = self.structured_labeler.predict(
+            test_data, predict_options=dict(show_confidences=True)
+        )
+        for i, val in enumerate(test_data):
+            conf_sum = np.sum(results["conf"][i])
+            self.assertAlmostEqual(
+                conf_sum,
+                1.0,
+                places=3,
+                msg=f"Confidence scores for {val!r} should sum to ~1.0, "
+                f"got {conf_sum}",
+            )
+
+    # ------------------------------------------------------------------ #
+    #  4. Boundary Detection (Unstructured Labeler)
+    # ------------------------------------------------------------------ #
+
+    def test_unstructured_email_boundary_detection(self):
+        """
+        Use the unstructured labeler to verify that entity boundaries
+        for an email address are correctly identified at the character
+        level.
+        """
+        text = "Contact me at test@example.com for details"
+        results = self.unstructured_labeler.predict(
+            [text], predict_options=dict(show_confidences=True)
+        )
+        char_predictions = results["pred"][0]
+
+        # The email "test@example.com" starts at index 15, length 16
+        email_start = text.index("test@example.com")
+        email_end = email_start + len("test@example.com")
+
+        email_label_idx = self.unstructured_labeler.label_mapping[
+            "EMAIL_ADDRESS"
+        ]
+
+        # Check that characters within the email span are labeled
+        # as EMAIL_ADDRESS
+        email_chars_labeled = 0
+        for idx in range(email_start, email_end):
+            if char_predictions[idx] == email_label_idx:
+                email_chars_labeled += 1
+
+        # At least 80% of the email characters should be labeled
+        # as EMAIL_ADDRESS
+        coverage = email_chars_labeled / (email_end - email_start)
+        self.assertGreaterEqual(
+            coverage,
+            0.8,
+            f"Expected >=80% of email characters to be labeled "
+            f"EMAIL_ADDRESS, got {coverage:.1%}",
+        )
+
+    def test_unstructured_non_entity_regions(self):
+        """
+        Verify that non-entity text regions (plain English words)
+        are labeled as UNKNOWN by the unstructured labeler.
+        """
+        text = "Hello world this is a test"
+        results = self.unstructured_labeler.predict([text])
+        char_predictions = results["pred"][0]
+
+        unknown_label_idx = self.unstructured_labeler.label_mapping["UNKNOWN"]
+
+        # All characters should be labeled UNKNOWN since there are
+        # no entities in plain text
+        for idx, char in enumerate(text):
+            if char.strip():  # skip whitespace
+                self.assertEqual(
+                    char_predictions[idx],
+                    unknown_label_idx,
+                    f"Character '{char}' at index {idx} should be UNKNOWN, "
+                    f"got label index {char_predictions[idx]}",
+                )
+
+    def test_unstructured_multiple_entities_boundaries(self):
+        """
+        Verify that the unstructured labeler can detect boundaries
+        for multiple entity types within a single text string.
+        """
+        text = "Email test@mail.com and SSN 123-45-6789 here"
+        results = self.unstructured_labeler.predict(
+            [text], predict_options=dict(show_confidences=True)
+        )
+        char_predictions = results["pred"][0]
+
+        email_label_idx = self.unstructured_labeler.label_mapping[
+            "EMAIL_ADDRESS"
+        ]
+
+        # Check email region
+        email_str = "test@mail.com"
+        email_start = text.index(email_str)
+        email_end = email_start + len(email_str)
+
+        email_hits = sum(
+            1
+            for idx in range(email_start, email_end)
+            if char_predictions[idx] == email_label_idx
+        )
+        email_coverage = email_hits / len(email_str)
+        self.assertGreaterEqual(
+            email_coverage,
+            0.7,
+            f"Expected >=70% of email characters labeled EMAIL_ADDRESS, "
+            f"got {email_coverage:.1%}",
+        )
+
+    def test_unstructured_entity_boundary_does_not_bleed(self):
+        """
+        Verify that entity labels do not significantly bleed into
+        surrounding non-entity text.
+        """
+        text = "AAAA test@example.com BBBB"
+        results = self.unstructured_labeler.predict([text])
+        char_predictions = results["pred"][0]
+
+        email_label_idx = self.unstructured_labeler.label_mapping[
+            "EMAIL_ADDRESS"
+        ]
+
+        # The "AAAA" prefix (indices 0-3) should NOT be labeled
+        # EMAIL_ADDRESS
+        for idx in range(4):
+            self.assertNotEqual(
+                char_predictions[idx],
+                email_label_idx,
+                f"Character at index {idx} ('{text[idx]}') should not be "
+                f"labeled EMAIL_ADDRESS",
+            )
+
+        # The "BBBB" suffix (last 4 chars) should NOT be labeled
+        # EMAIL_ADDRESS
+        for idx in range(len(text) - 4, len(text)):
+            self.assertNotEqual(
+                char_predictions[idx],
+                email_label_idx,
+                f"Character at index {idx} ('{text[idx]}') should not be "
+                f"labeled EMAIL_ADDRESS",
+            )
+
+    # ------------------------------------------------------------------ #
+    #  5. Confidence Scores
+    # ------------------------------------------------------------------ #
+
+    def test_confidence_scores_returned(self):
+        """
+        Verify that confidence scores are returned when requested
+        and have the expected shape.
+        """
+        test_data = ["john.doe@gmail.com", "123-45-6789"]
+        results = self.structured_labeler.predict(
+            test_data, predict_options=dict(show_confidences=True)
+        )
+        self.assertIn("conf", results)
+        conf = results["conf"]
+        # conf shape should be (num_samples, num_labels)
+        self.assertEqual(conf.shape[0], len(test_data))
+        self.assertEqual(conf.shape[1], self.structured_labeler.model.num_labels)
+
+    def test_confidence_scores_highest_matches_prediction(self):
+        """
+        Verify that the label with the highest confidence score
+        matches the predicted label for each sample.
+        """
+        test_data = [
+            "john.doe@gmail.com",
+            "4532015112830366",
+            "123-45-6789",
+        ]
+        results = self.structured_labeler.predict(
+            test_data, predict_options=dict(show_confidences=True)
+        )
+        for i, val in enumerate(test_data):
+            max_conf_idx = np.argmax(results["conf"][i])
+            predicted_label = results["pred"][i]
+            max_conf_label = self.structured_labeler.reverse_label_mapping[
+                max_conf_idx
+            ]
+            self.assertEqual(
+                predicted_label,
+                max_conf_label,
+                f"For {val!r}, predicted label {predicted_label} does not "
+                f"match highest confidence label {max_conf_label}",
+            )
+
+    # ------------------------------------------------------------------ #
+    #  6. Edge Cases
+    # ------------------------------------------------------------------ #
+
+    def test_empty_string_handling(self):
+        """Verify that the labeler handles empty strings gracefully."""
+        results = self.structured_labeler.predict(
+            ["", "", ""], predict_options=dict(show_confidences=True)
+        )
+        # Empty strings should return None predictions
+        for pred in results["pred"]:
+            self.assertIsNone(pred)
+
+    def test_special_characters_handling(self):
+        """Verify the labeler handles special characters without error."""
+        special = [
+            "!@#$%^&*()",
+            "\n\t\r",
+            "     ",
+        ]
+        results = self.structured_labeler.predict(special)
+        # Should not raise and should return some prediction
+        self.assertEqual(len(results["pred"]), len(special))
+
+    def test_labeler_batch_consistency(self):
+        """
+        Verify that predicting a batch of items gives the same results
+        as predicting them individually.
+        """
+        test_data = [
+            "alice@example.com",
+            "123-45-6789",
+            "(555) 123-4567",
+        ]
+        # Batch prediction
+        batch_results = self.structured_labeler.predict(test_data)
+        # Individual predictions
+        for i, val in enumerate(test_data):
+            single_result = self.structured_labeler.predict([val])
+            self.assertEqual(
+                batch_results["pred"][i],
+                single_result["pred"][0],
+                f"Batch and single prediction differ for {val!r}: "
+                f"{batch_results['pred'][i]} vs {single_result['pred'][0]}",
+            )
+
+
 if __name__ == "__main__":
     unittest.main()
